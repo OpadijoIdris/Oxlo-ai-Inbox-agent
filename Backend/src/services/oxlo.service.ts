@@ -5,8 +5,9 @@ import { KnowledgeService } from "./knowledge.service.js";
 
 dotenv.config();
 
-const OXLO_API_KEY = process.env.OXLO_API_KEY;
-const OXLO_BASE_URL = "https://api.oxlo.ai/v1/chat/completions";
+const DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1/chat/completions";
+const DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b";
+const REQUEST_TIMEOUT_MS = 15000;
 
 export interface AnalysisResponse {
   category: string;
@@ -20,8 +21,16 @@ export interface AnalysisResponse {
 
 export class OxloService {
   static async analyzeMessage(userId: string, userMessage: string, retries = 3): Promise<AnalysisResponse> {
-    if (!OXLO_API_KEY) {
-      throw new Error("OXLO_API_KEY is not defined in environment variables");
+    const legacyOxloKey = process.env.OXLO_API_KEY;
+    const apiKey =
+      process.env.GROQ_API_KEY ||
+      process.env.LLM_API_KEY ||
+      (legacyOxloKey?.startsWith("gsk_") ? legacyOxloKey : undefined);
+    const baseUrl = process.env.GROQ_BASE_URL || process.env.LLM_BASE_URL || DEFAULT_GROQ_BASE_URL;
+    const model = process.env.GROQ_MODEL || process.env.LLM_MODEL || DEFAULT_GROQ_MODEL;
+
+    if (!apiKey) {
+      throw new Error("GROQ_API_KEY is not defined in environment variables");
     }
 
     // 1. Fetch Structured Business Profile
@@ -77,40 +86,68 @@ ${userMessage}
     for (let i = 0; i < retries; i++) {
       try {
         const response = await axios.post(
-          OXLO_BASE_URL,
+          baseUrl,
           {
-            model: "llama-3.2-3b",
-            messages: [{ role: "user", content: prompt }],
+            model,
+            messages: [
+              {
+                role: "system",
+                content: "You are a customer support AI assistant. Always respond with valid JSON only.",
+              },
+              { role: "user", content: prompt },
+            ],
             response_format: { type: "json_object" },
           },
           {
             headers: {
-              Authorization: `Bearer ${OXLO_API_KEY}`,
+              Authorization: `Bearer ${apiKey}`,
               "Content-Type": "application/json",
             },
+            timeout: REQUEST_TIMEOUT_MS,
           }
         );
 
-        const content = response.data.choices[0].message.content;
-        return JSON.parse(content) as AnalysisResponse;
+        const rawContent: string = response.data.choices[0].message.content;
+        const cleanedContent = rawContent
+          .replace(/^```json\s*/i, "")
+          .replace(/^```\s*/i, "")
+          .replace(/```$/i, "")
+          .trim();
+
+        return JSON.parse(cleanedContent) as AnalysisResponse;
       } catch (error: any) {
-        const isTrafficError = 
-          error.response?.data?.detail?.toLowerCase().includes("high traffic") || 
-          error.response?.status === 429 ||
-          error.response?.status === 503;
-        
-        if (isTrafficError && i < retries - 1) {
+        const status = error.response?.status;
+        const apiErrorMessage = error.response?.data?.error?.message || error.response?.data?.detail;
+        const isTransientError =
+          status === 429 ||
+          status === 502 ||
+          status === 503 ||
+          apiErrorMessage?.toLowerCase().includes("high traffic") ||
+          apiErrorMessage?.toLowerCase().includes("rate limit");
+
+        if (isTransientError && i < retries - 1) {
           const waitTime = Math.pow(2, i) * 1000;
-          console.log(`Oxlo API busy. Retrying in ${waitTime}ms... (Attempt ${i + 1}/${retries})`);
+          console.log(`AI provider busy. Retrying in ${waitTime}ms... (Attempt ${i + 1}/${retries})`);
           await new Promise(resolve => setTimeout(resolve, waitTime));
           continue;
         }
 
-        console.error("Oxlo API Error:", error.response?.data || error.message);
-        throw new Error("Failed to analyze message with Oxlo AI. The service is currently overloaded, please try again in a few seconds.");
+        console.error("AI Provider Error:", error.response?.data || error.message);
+
+        if (status === 401 || status === 403) {
+          throw new Error("Invalid Groq API key or unauthorized request. Please check GROQ_API_KEY.");
+        }
+        if (error.code === "ECONNABORTED") {
+          throw new Error("AI analysis timed out while contacting Groq. Please try again.");
+        }
+        if (status === 429 || status === 503) {
+          throw new Error("Groq AI is temporarily busy or rate-limited. Please try again shortly.");
+        }
+
+        throw new Error(apiErrorMessage || "Failed to analyze message with Groq AI. Please try again.");
       }
     }
-    
-    throw new Error("Oxlo AI is temporarily unavailable due to high traffic. Please try again shortly.");
+
+    throw new Error("Groq AI is temporarily unavailable. Please try again shortly.");
   }
 }

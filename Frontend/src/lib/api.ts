@@ -8,6 +8,7 @@ if (process.env.NODE_ENV === 'production' && baseURL.includes('localhost')) {
 
 const api = axios.create({
   baseURL,
+  timeout: 30000,
 });
 
 // Add a request interceptor to include the token in all requests
